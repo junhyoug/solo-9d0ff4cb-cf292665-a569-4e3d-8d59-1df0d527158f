@@ -3,83 +3,176 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kubernetes 索引作业 · 切片交付演练</title>
+  <title>Kubernetes 索引作业 · 切片交付演练（操作点续演）</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
 </head>
 <body>
   <header class="topbar">
     <div class="titles">
       <h1>Kubernetes 索引作业 · 切片交付演练</h1>
-      <p class="subtitle">切片从 0 连续编号；模拟 Pod 交件与退出，核对成果清单和名额占用。</p>
+      <p class="subtitle">切片从 0 连续编号；模拟 Pod 交件与退出，核对成果清单和名额占用。可从最近 20 次成功操作另开副本，换个退出顺序续演。</p>
     </div>
     <div class="slot-meter" id="slot-meter" aria-live="polite">
-      <div class="slot-title">名额占用 <strong id="slot-text">0 / 2</strong></div>
+      <div class="slot-title">原演练名额占用 <strong id="slot-text">0 / 2</strong></div>
       <div class="slot-dots" id="slot-dots"></div>
       <p class="slot-note">正在退出的 Pod 也占一个名额</p>
     </div>
   </header>
 
-  <section class="controls" aria-labelledby="controls-heading">
-    <h2 id="controls-heading" class="sr-only">控制区</h2>
-    <form id="total-form" class="control-form" autocomplete="off">
-      <label for="total-input">切片总数</label>
-      <input id="total-input" name="total" type="number" min="0" max="100" step="1" value="6" inputmode="numeric">
-      <button type="submit" class="btn primary">调整范围</button>
-      <span class="hint">缩减会撤下越界成果并让越界 Pod 退出；扩回后切片需重跑。</span>
-    </form>
-    <div class="control-actions">
-      <button type="button" class="btn ghost" id="reset-btn">重置演练</button>
-    </div>
-  </section>
-
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <section class="stats" id="stats" aria-label="概览"></section>
-
-  <main class="layout">
-    <section class="panel span-2" aria-labelledby="tiles-heading">
-      <div class="panel-head">
-        <h2 id="tiles-heading">切片范围</h2>
-        <span class="panel-note" id="scope-note"></span>
-      </div>
-      <div class="tile-grid" id="tile-grid"></div>
-      <div class="out-scope" id="out-scope" hidden>
-        <h3>越界切片（已撤出当前范围，成果撤下，Pod 退出中或已退出）</h3>
-        <div class="tile-grid compact" id="out-scope-grid"></div>
-      </div>
-    </section>
-
-    <section class="panel" aria-labelledby="pods-heading">
-      <div class="panel-head">
-        <h2 id="pods-heading">Pod 交件 / 退出</h2>
-        <span class="panel-note">按创建时间倒序</span>
-      </div>
-      <div class="pod-list" id="pod-list"></div>
-    </section>
-
-    <section class="panel" aria-labelledby="artifacts-heading">
-      <div class="panel-head">
-        <h2 id="artifacts-heading">成果清单</h2>
-        <span class="panel-note" id="artifact-count"></span>
-      </div>
-      <ul class="artifact-list" id="artifact-list"></ul>
-      <div class="revoked-block">
-        <h3>撤下记录</h3>
-        <ul class="revoked-list" id="revoked-list"></ul>
+  <div id="main-scene" data-scene-root="main">
+    <section class="controls" aria-labelledby="controls-heading">
+      <h2 id="controls-heading" class="sr-only">控制区</h2>
+      <form id="total-form" class="control-form" autocomplete="off">
+        <label for="total-input">切片总数</label>
+        <input id="total-input" name="total" type="number" min="0" max="100" step="1" value="6" inputmode="numeric">
+        <button type="submit" class="btn primary">调整范围</button>
+        <span class="hint">缩减会撤下越界成果并让越界 Pod 退出；扩回后切片需重跑。</span>
+      </form>
+      <div class="control-actions">
+        <button type="button" class="btn ghost" id="reset-btn">重置演练</button>
       </div>
     </section>
 
-    <section class="panel span-2" aria-labelledby="events-heading">
-      <div class="panel-head">
-        <h2 id="events-heading">事件日志</h2>
-        <span class="panel-note">最新在前</span>
+    <section class="ops-wrap" aria-labelledby="ops-heading">
+      <div class="panel ops-panel">
+        <div class="panel-head">
+          <h2 id="ops-heading">操作点 · 本场最近 20 次成功操作</h2>
+          <span class="panel-note">选一步 → 按该步刚完成时的状态另开一场演练副本；副本同时只开一场</span>
+        </div>
+        <div id="op-reselect-hint" class="reselect-hint" hidden role="alert">
+          你选中的操作已移出最近 20 次成功操作列表（也可能原演练已重置），请在下面重新选择一步，再另开副本。
+        </div>
+        <ol id="op-list" class="op-list" aria-label="最近成功操作列表"></ol>
+        <div class="op-footer">
+          <span id="op-selected" class="op-selected">尚未选择操作点。</span>
+          <button type="button" id="op-open-btn" class="btn primary" disabled>从此步另开演练副本</button>
+        </div>
       </div>
-      <ol class="event-list" id="event-list"></ol>
     </section>
-  </main>
+
+    <section class="stats" id="stats" aria-label="概览"></section>
+
+    <main class="layout">
+      <section class="panel span-2" aria-labelledby="tiles-heading">
+        <div class="panel-head">
+          <h2 id="tiles-heading">切片范围</h2>
+          <span class="panel-note" id="scope-note"></span>
+        </div>
+        <div class="tile-grid" id="tile-grid"></div>
+        <div class="out-scope" id="out-scope" hidden>
+          <h3>越界切片（已撤出当前范围，成果撤下，Pod 退出中或已退出）</h3>
+          <div class="tile-grid compact" id="out-scope-grid"></div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="pods-heading">
+        <div class="panel-head">
+          <h2 id="pods-heading">Pod 交件 / 退出</h2>
+          <span class="panel-note">按创建时间倒序</span>
+        </div>
+        <div class="pod-list" id="pod-list"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="artifacts-heading">
+        <div class="panel-head">
+          <h2 id="artifacts-heading">成果清单</h2>
+          <span class="panel-note" id="artifact-count"></span>
+        </div>
+        <ul class="artifact-list" id="artifact-list"></ul>
+        <div class="revoked-block">
+          <h3>撤下记录</h3>
+          <ul class="revoked-list" id="revoked-list"></ul>
+        </div>
+      </section>
+
+      <section class="panel span-2" aria-labelledby="events-heading">
+        <div class="panel-head">
+          <h2 id="events-heading">事件日志</h2>
+          <span class="panel-note">最新在前</span>
+        </div>
+        <ol class="event-list" id="event-list"></ol>
+      </section>
+    </main>
+  </div>
+
+  <section id="rehearsal-scene" class="rehearsal-scene" data-scene-root="rehearsal" hidden aria-label="演练副本">
+    <div class="rehearsal-banner">
+      <div class="rehearsal-title">
+        <span class="reh-tag">演练副本 · 独立第二场</span>
+        <strong id="r-source-title">从操作点续演</strong>
+        <span id="r-source-message" class="reh-source-msg"></span>
+      </div>
+      <div class="rehearsal-banner-actions">
+        <div class="slot-meter reh-slot-meter">
+          <div class="slot-title">副本名额 <strong id="r-slot-text">0 / 2</strong></div>
+          <div class="slot-dots" id="r-slot-dots"></div>
+        </div>
+        <button type="button" class="btn small ghost" id="r-refresh-btn">刷新副本</button>
+        <button type="button" class="btn small danger" id="rehearsal-close-btn">关闭副本后可另开</button>
+      </div>
+    </div>
+
+    <section class="controls reh-controls" aria-label="副本控制区">
+      <form id="r-total-form" class="control-form" autocomplete="off">
+        <label for="r-total-input">副本切片总数</label>
+        <input id="r-total-input" type="number" min="0" max="100" step="1" value="6" inputmode="numeric">
+        <button type="submit" class="btn primary">调整副本范围</button>
+        <span class="hint">副本上改范围、交件、退出都不会改动原演练；原演练重置后副本仍可继续。</span>
+      </form>
+      <div class="control-actions">
+        <button type="button" class="btn ghost" id="r-reset-btn">重置副本</button>
+      </div>
+    </section>
+
+    <section class="stats" id="r-stats" aria-label="副本概览"></section>
+
+    <main class="layout reh-layout">
+      <section class="panel span-2" aria-labelledby="r-tiles-heading">
+        <div class="panel-head">
+          <h2 id="r-tiles-heading">副本切片范围（接续当时轮次 / 派发次数，含越界切片）</h2>
+          <span class="panel-note" id="r-scope-note"></span>
+        </div>
+        <div class="tile-grid" id="r-tile-grid"></div>
+        <div class="out-scope" id="r-out-scope" hidden>
+          <h3>副本越界切片</h3>
+          <div class="tile-grid compact" id="r-out-scope-grid"></div>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="r-pods-heading">
+        <div class="panel-head">
+          <h2 id="r-pods-heading">副本 Pod 交件 / 退出（含仍占名额的退出中 Pod）</h2>
+          <span class="panel-note">按创建时间倒序</span>
+        </div>
+        <div class="pod-list" id="r-pod-list"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="r-artifacts-heading">
+        <div class="panel-head">
+          <h2 id="r-artifacts-heading">副本成果清单（接续有效成果）</h2>
+          <span class="panel-note" id="r-artifact-count"></span>
+        </div>
+        <ul class="artifact-list" id="r-artifact-list"></ul>
+        <div class="revoked-block">
+          <h3>副本撤下记录</h3>
+          <ul class="revoked-list" id="r-revoked-list"></ul>
+        </div>
+      </section>
+
+      <section class="panel span-2" aria-labelledby="r-events-heading">
+        <div class="panel-head">
+          <h2 id="r-events-heading">副本事件日志</h2>
+          <span class="panel-note">最新在前 · 副本开启后重新记录</span>
+        </div>
+        <ol class="event-list" id="r-event-list"></ol>
+      </section>
+    </main>
+  </section>
 
   <footer class="footnote">
-    <p>规则：最多同时占两个名额；交件不会释放名额，Pod 退出后才释放；同号补派必须等旧 Pod 退出；旧 Pod 迟到的成果一律不入清单。</p>
+    <p>规则：最多同时占两个名额；交件不会释放名额，Pod 退出后才释放；同号补派必须等旧 Pod 退出；旧 Pod 迟到的成果一律不入清单。操作点只保存有界的续演状态（全部切片、至多 2 个占名额 Pod、有效成果），不随已退出 Pod 或日志条数变大。</p>
   </footer>
 
   <script src="{{ url_for('static', filename='app.js') }}"></script>

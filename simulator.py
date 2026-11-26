@@ -14,6 +14,7 @@ deliberately independent of Flask so the state machine can be tested directly.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import threading
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ MAX_SLOTS = 2
 MAX_TOTAL = 100
 DEFAULT_TOTAL = 6
 MAX_EVENTS = 300
+MAX_OPERATIONS = 20
 MAX_ARTIFACT_NAME = 80
 
 LIVE_STATES = frozenset({"running", "terminating"})
@@ -44,6 +46,16 @@ POD_STATE_LABELS = {
 
 EVENT_LEVELS = frozenset({"info", "success", "warning"})
 
+# Human readable names for the successful operations that can be replayed
+# from an operation point ("回到这一步刚完成时的状态另开一场演练").
+OPERATION_LABELS = {
+    "reset": "重置演练",
+    "total": "调整范围",
+    "deliver": "交件",
+    "exit": "请求退出",
+    "finish_exit": "完成退出",
+}
+
 
 class SimulatorError(ValueError):
     """Base class for simulator errors that map to HTTP error responses."""
@@ -57,11 +69,65 @@ class NotFoundError(SimulatorError):
     """The referenced pod does not exist (maps to HTTP 404)."""
 
 
+class OperationUnavailableError(NotFoundError):
+    """The selected operation point is no longer in the recent-op list.
+
+    It was either pushed out by the 20-operation cap or removed by a reset.
+    The web layer maps this to HTTP 409 because the user's selection conflicts
+    with the currently listed operations and must be chosen again.
+    """
+
+
+class RehearsalConflictError(SimulatorError):
+    """A rehearsal copy is already open or none is open (maps to HTTP 409)."""
+
+
 @dataclass(frozen=True)
 class ActionResult:
     ok: bool
     message: str
     kind: str = "success"  # success | info | warning
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """Compact continuation state for one operation point.
+
+    Only state that can affect future dispatching / delivery is retained:
+
+    * every tile (including out-of-scope tiles, with epoch and attempts),
+      bounded by ``MAX_TOTAL``;
+    * live pods only (running / terminating), bounded by ``MAX_SLOTS``;
+    * currently valid artifacts, bounded by ``MAX_TOTAL``.
+
+    Exited pods and event-log entries are deliberately not copied, so the
+    extra time and space used to record an operation point never grows with
+    the number of exited pods or log entries.
+    """
+
+    total: int
+    tiles: tuple[Any, ...]
+    live_pods: tuple[Any, ...]
+    artifacts: tuple[dict[str, Any], ...]
+
+
+class OperationRecord(dict):
+    """One row in the recent-successful-operations list.
+
+    Stored as a dict so both ``op["id"]`` and ``op.id`` access styles work in
+    tests / callers.  The non-JSON checkpoint is kept under the
+    ``checkpoint`` / ``memento`` keys and stripped by :meth:`public`.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:  # pragma: no cover - debugging aid
+            raise AttributeError(name) from exc
+
+    def public(self) -> dict[str, Any]:
+        hidden = {"checkpoint", "memento"}
+        return {key: value for key, value in self.items() if key not in hidden}
 
 
 @dataclass
@@ -122,6 +188,22 @@ class Simulator:
         self.artifacts: list[dict[str, Any]] = []
         self.revoked: list[dict[str, Any]] = []
 
+        # Recent successful operations with compact checkpoints (max
+        # MAX_OPERATIONS).  ``recent_operations`` is an alias to the same
+        # list for callers that prefer that name.
+        self.operations: list[OperationRecord] = []
+        self.recent_operations = self.operations
+        self._op_seq = 0
+        # Identity index of live (slot-holding) pods, kept in sync by the
+        # state transitions below so checkpoint building is O(MAX_SLOTS)
+        # rather than scanning the full (unbounded) exited-pod history.
+        self._live: dict[str, Pod] = {}
+        # Scene metadata: the primary drill is "main"; forks are "rehearsal".
+        self.scene = "main"
+        self.rehearsal_id: str | None = None
+        self.source_operation_id: str | None = None
+        self.source_operation: dict[str, Any] | None = None
+
         with self.lock:
             self._rebuild(total)
             self._log(
@@ -139,6 +221,10 @@ class Simulator:
             self._rebuild(total)
             self.events.clear()
             self._seq = 0
+            # A reset opens a fresh drill session: old operation points are no
+            # longer selectable.  ``_op_seq`` intentionally keeps increasing so
+            # pre-reset operation ids can never collide with new ones.
+            self.operations.clear()
             self._log(
                 "info",
                 f"演练重置：切片 0-{total - 1} 共 {total} 片，"
@@ -148,7 +234,9 @@ class Simulator:
             message = f"演练已重置，切片总数 {total}。"
             if dispatched:
                 message += f" 已派发 {', '.join(pod.id for pod in dispatched)}。"
-            return ActionResult(True, message, "success")
+            result = ActionResult(True, message, "success")
+            self._record_operation("reset", result)
+            return result
 
     def _rebuild(self, total: int) -> None:
         self.total = total
@@ -156,6 +244,7 @@ class Simulator:
         self.pods = []
         self.artifacts = []
         self.revoked = []
+        self._live.clear()
 
     # ------------------------------------------------------------------ total
 
@@ -164,7 +253,9 @@ class Simulator:
         with self.lock:
             old = self.total
             if total == old:
-                return ActionResult(True, f"切片总数已经是 {total}，没有变化。", "info")
+                result = ActionResult(True, f"切片总数已经是 {total}，没有变化。", "info")
+                self._record_operation("total", result)
+                return result
 
             if total < old:
                 affected, withdrawn, terminating = self._shrink(old, total)
@@ -198,7 +289,9 @@ class Simulator:
             dispatched = self._dispatch()
             if dispatched:
                 message += f" 新派发 {', '.join(pod.id for pod in dispatched)}。"
-            return ActionResult(True, message, "success")
+            result = ActionResult(True, message, "success")
+            self._record_operation("total", result)
+            return result
 
     def _shrink(self, old: int, new: int) -> tuple[list[int], int, int]:
         affected: list[int] = []
@@ -322,10 +415,12 @@ class Simulator:
                 "success",
                 f"切片 {tile.index} 收下成果 {artifact_name}（{pod.id}）。",
             )
-            return ActionResult(
+            result = ActionResult(
                 True,
                 f"切片 {tile.index} 已收下成果 {artifact_name}；Pod 仍占名额，退出后释放。",
             )
+            self._record_operation("deliver", result)
+            return result
 
     def request_exit(self, pod_id: str) -> ActionResult:
         with self.lock:
@@ -342,9 +437,11 @@ class Simulator:
                 "info",
                 f"Pod {pod.id} 开始退出：名额仍被占用，完成退出后才释放。",
             )
-            return ActionResult(
+            result = ActionResult(
                 True, f"Pod {pod.id} 开始退出；退出完成前仍占用 1 个名额。"
             )
+            self._record_operation("exit", result)
+            return result
 
     def finish_exit(self, pod_id: str) -> ActionResult:
         with self.lock:
@@ -357,6 +454,7 @@ class Simulator:
                 )
             pod.state = "exited"
             pod.exited_at = _now()
+            self._live.pop(pod.id, None)
             tile = self.tiles[pod.index]
             if not tile.completed and tile.in_scope:
                 self._log(
@@ -375,7 +473,9 @@ class Simulator:
             message = f"Pod {pod.id} 已退出，释放 1 个名额。"
             if dispatched:
                 message += f" 已补派 {', '.join(item.id for item in dispatched)}。"
-            return ActionResult(True, message)
+            result = ActionResult(True, message)
+            self._record_operation("finish_exit", result)
+            return result
 
     # --------------------------------------------------------------- internals
 
@@ -387,7 +487,7 @@ class Simulator:
         replacement for an index is only created after the old pod has exited.
         """
         created: list[Pod] = []
-        live_pods = [pod for pod in self.pods if pod.state in LIVE_STATES]
+        live_pods = list(self._live.values())
         live_indices = {pod.index for pod in live_pods}
         occupied = len(live_pods)
         for tile in self.tiles[: self.total]:
@@ -408,6 +508,7 @@ class Simulator:
                 created_at=_now(),
             )
             self.pods.append(pod)
+            self._live[pod.id] = pod
             live_indices.add(tile.index)
             occupied += 1
             created.append(pod)
@@ -445,6 +546,185 @@ class Simulator:
         if len(self.events) > MAX_EVENTS:
             del self.events[: len(self.events) - MAX_EVENTS]
 
+    # ------------------------------------------------- operation points/forks
+
+    def _make_checkpoint(self) -> Checkpoint:
+        """Compact continuation memento of the current state.
+
+        Must be called with ``self.lock`` held.  Cost is bounded by
+        ``MAX_TOTAL + MAX_SLOTS`` and never touches ``self.pods`` history
+        (exited pods), ``self.events`` or ``self.revoked``.
+        """
+        return Checkpoint(
+            total=self.total,
+            tiles=tuple(copy.deepcopy(self.tiles)),
+            live_pods=tuple(copy.deepcopy(list(self._live.values()))),
+            artifacts=tuple(copy.deepcopy(self.artifacts)),
+        )
+
+    def _record_operation(
+        self, kind: str, result: ActionResult
+    ) -> OperationRecord:
+        """Record a successful operation together with its checkpoint.
+
+        Must be called with ``self.lock`` held.  The list keeps at most
+        ``MAX_OPERATIONS`` entries; evicting an entry drops its checkpoint.
+        """
+        self._op_seq += 1
+        op_id = f"op-{self._op_seq}"
+        checkpoint = self._make_checkpoint()
+        op = OperationRecord(
+            id=op_id,
+            operation_id=op_id,
+            seq=self._op_seq,
+            kind=kind,
+            label=OPERATION_LABELS.get(kind, kind),
+            title=OPERATION_LABELS.get(kind, kind),
+            message=result.message,
+            at=_now(),
+            total=self.total,
+            ok=True,
+            checkpoint=checkpoint,
+            memento=checkpoint,
+        )
+        self.operations.append(op)
+        if len(self.operations) > MAX_OPERATIONS:
+            del self.operations[: len(self.operations) - MAX_OPERATIONS]
+        return op
+
+    def list_operations(self) -> list[dict[str, Any]]:
+        """Recent successful operations, newest first (checkpoints stripped)."""
+        with self.lock:
+            return [op.public() for op in reversed(self.operations)]
+
+    def operations_chronological(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return [op.public() for op in self.operations]
+
+    # Naming aliases for callers/tests that phrase the API differently.
+    get_operations = list_operations
+    recent_operation_list = list_operations
+
+    def _find_operation(self, ref: Any) -> OperationRecord | None:
+        if isinstance(ref, OperationRecord):
+            return ref if ref in self.operations else None
+        if isinstance(ref, dict):
+            for key in ("id", "operation_id", "seq"):
+                if key in ref:
+                    found = self._find_operation(ref[key])
+                    if found is not None:
+                        return found
+            return None
+        text = str(ref).strip()
+        numeric: int | None
+        try:
+            numeric = int(text)
+        except ValueError:
+            numeric = None
+        for op in self.operations:
+            if op["id"] == text or op["operation_id"] == text:
+                return op
+            if numeric is not None and op["seq"] == numeric:
+                return op
+            # Tolerate references such as "3" matching "op-3".
+            if numeric is not None and op["id"] == f"op-{numeric}":
+                return op
+        return None
+
+    def get_operation_record(self, ref: Any) -> OperationRecord:
+        """Return a currently listed operation or raise a reselect error."""
+        with self.lock:
+            op = self._find_operation(ref)
+            if op is None:
+                raise OperationUnavailableError(
+                    f"所选操作点（{ref}）已不在最近 {MAX_OPERATIONS} 次成功操作列表中"
+                    "（可能已被新操作挤出，或随原演练重置被清空），请重新选择一步。"
+                )
+            return op
+
+    def get_operation(self, ref: Any) -> dict[str, Any]:
+        with self.lock:
+            return self.get_operation_record(ref).public()
+
+    def checkpoint_for(self, ref: Any) -> Checkpoint:
+        with self.lock:
+            return self.get_operation_record(ref)["checkpoint"]
+
+    @property
+    def checkpoints(self) -> dict[str, Checkpoint]:
+        """Mapping of every currently listed operation id/seq to its memento."""
+        with self.lock:
+            mapping: dict[str, Checkpoint] = {}
+            for op in self.operations:
+                mapping[op["id"]] = op["checkpoint"]
+                mapping[str(op["seq"])] = op["checkpoint"]
+                mapping[op["seq"]] = op["checkpoint"]
+            return mapping
+
+    @classmethod
+    def from_checkpoint(
+        cls, checkpoint: Checkpoint, source_operation: dict[str, Any] | None = None
+    ) -> "Simulator":
+        """Reconstruct an independent drill from a compact operation memento."""
+        forked = cls.__new__(cls)
+        forked.lock = threading.RLock()
+        forked.events = []
+        forked._seq = 0
+        forked.total = checkpoint.total
+        forked.tiles = list(copy.deepcopy(checkpoint.tiles))
+        live_pods = list(copy.deepcopy(checkpoint.live_pods))
+        # Creation/dispatch order is preserved; snapshot reverses it.
+        forked.pods = live_pods
+        forked.artifacts = list(copy.deepcopy(checkpoint.artifacts))
+        forked.revoked = []
+        forked.operations = []
+        forked.recent_operations = forked.operations
+        forked._op_seq = 0
+        forked._live = {pod.id: pod for pod in live_pods}
+        forked.scene = "rehearsal"
+        forked.rehearsal_id = None
+        if source_operation is not None:
+            forked.source_operation_id = source_operation.get("id")
+            forked.source_operation = dict(source_operation)
+        else:
+            forked.source_operation_id = None
+            forked.source_operation = None
+        forked._log(
+            "info",
+            "演练副本：从操作点刚完成时的状态续演；切片轮次、派发次数（含越界切片）、"
+            "有效成果和仍占名额的 Pod 均已接续，副本与原演练互不影响。",
+        )
+        return forked
+
+    def fork_at(
+        self, ref: Any = None, *, operation_id: Any = None
+    ) -> "Simulator":
+        """Open an independent drill at the state just after ``ref``.
+
+        The fork continues tile epochs / attempt counters (including
+        out-of-scope tiles), valid artifacts and every live pod still holding
+        a slot (including terminating ones).  Exited-pod history and event /
+        revoked logs start empty on the copy because they cannot affect future
+        dispatching.
+        """
+        with self.lock:
+            if ref is None:
+                ref = operation_id
+            op = self.get_operation_record(ref)
+            forked = self.from_checkpoint(op["checkpoint"], op.public())
+            forked._log(
+                "info",
+                f"来源操作点 {op['id']}（{op['label']}）；"
+                "副本上的改范围、交件与退出都不会影响原演练。",
+            )
+            return forked
+
+    # Concise aliases for the same operation-point fork.
+    fork = fork_at
+    clone_at = fork_at
+    open_copy = fork_at
+    rehearse_from = fork_at
+
     @staticmethod
     def _valid_total(total: int) -> int:
         if isinstance(total, bool) or not isinstance(total, int):
@@ -479,10 +759,20 @@ class Simulator:
             running = sum(1 for pod in self.pods if pod.state == "running")
             terminating = sum(1 for pod in self.pods if pod.state == "terminating")
             occupied = len(live)
+            operations = [op.public() for op in reversed(self.operations)]
             return {
+                "scene": getattr(self, "scene", "main"),
+                "rehearsal_id": getattr(self, "rehearsal_id", None),
+                "source_operation_id": getattr(self, "source_operation_id", None),
+                "source_operation": (
+                    dict(self.source_operation)
+                    if getattr(self, "source_operation", None)
+                    else None
+                ),
                 "total": self.total,
                 "max_slots": MAX_SLOTS,
                 "max_total": MAX_TOTAL,
+                "max_operations": MAX_OPERATIONS,
                 "scope": {"from": 0, "to": self.total - 1} if self.total else None,
                 "tiles": tiles,
                 "out_of_scope_tiles": out_of_scope,
@@ -490,6 +780,13 @@ class Simulator:
                 "artifacts": [dict(item) for item in self.artifacts],
                 "revoked": [dict(item) for item in reversed(self.revoked)],
                 "events": [dict(item) for item in reversed(self.events)],
+                "operations": operations,
+                "operations_chronological": [op.public() for op in self.operations],
+                # Common alias names for the operation list.
+                "recent_operations": operations,
+                "operation_history": operations,
+                "ops": operations,
+                "history": operations,
                 "stats": {
                     "occupied": occupied,
                     "free": MAX_SLOTS - occupied,
